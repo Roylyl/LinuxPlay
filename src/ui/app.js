@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id);
 let config,running=false,toastTimer,artUrl='',playing={},locale='zh-CN',updateState={},displayItems=[],displayLoading=true,displayRequest=0,displaySaveRequest=0,resolutionChoice,networkRequest=0,networkReadRequest=0,networkReadBusy=false,mediaFormat,displayError='',displayDraft,lastReceiverStatus='';
 const logs=[],pendingSaves=new Set(),networkEdits=new Map();
 let networkInfo=null,networkBusy=false;
+let resetPeripheralInput,peripheralSnapshot;
 const t=source=>WinPlayI18n.translate(source,config?.language||'system',locale);
 function formatText(source,values={}){return t(source).replace(/\{(\w+)\}/g,(_,key)=>String(values[key]??''))}
 function resultDetail(source){return source.split('；').map(t).join(WinPlayI18n.resolveLanguage(config?.language||'system',locale)==='en'?'; ':'；')}
@@ -24,7 +25,7 @@ function bindNetworkEditing(){for(const key of ['ssid','password','channel','net
 function wirelessFields(){
   const lan=config.wirelessMode==='lan';$('wirelessMode').value=config.wirelessMode||'hotspot';
   text('wireless-help',lan?'Linux与iPhone连接同一路由器，电脑可使用Wi-Fi或网线，并完成蓝牙配对。访客网络、客户端隔离和企业认证可能阻止连接。':'在Linux设置中开启移动热点，点击“读取当前网络和密码”，并完成iPhone蓝牙配对。信道0表示自动。');
-  text('hotspot-settings',lan?'打开定位设置':'打开移动热点');$('lan-bssid').hidden=!lan;
+  text('hotspot-settings',lan?'打开网络设置':'打开移动热点');$('lan-bssid').hidden=!lan;
   text('ssid-label',lan?'局域网Wi-Fi名称（SSID）':'本机热点名称');text('password-label',lan?'局域网Wi-Fi共享密码':'本机热点密码');
   $('ssid').dataset.i18nPlaceholder=lan?'两端共用的Wi-Fi名称':'Linux移动热点名称';$('ssid').placeholder=t($('ssid').dataset.i18nPlaceholder);
   $('read-network').disabled=networkReadBusy;
@@ -48,7 +49,22 @@ function renderNetwork(){
   action.hidden=false;action.dataset.operation=mode==='hotspot'?'settings-hotspot':'settings-network';text('network-action',mode==='hotspot'?'打开移动热点':'打开网络设置');
   $('hotspot-settings').hidden=mode==='hotspot';
 }
-function state(active){running=active;$('running-actions').hidden=!active;$('show-video').disabled=true;text('start',active?'应用并重新连接':'启动接收');if(!active)$('fps-fallback').hidden=true;text('side-status',active?'接收中':'未连接');$('side-dot').classList.toggle('connected',active)}
+function showReceiverConnected(){
+  $('lan-guide').hidden=true;
+  lastReceiverStatus='CarPlay已连接';
+  text('status',lastReceiverStatus);
+  text('status-detail','');
+  text('side-status',lastReceiverStatus);
+  $('side-dot').classList.toggle('connected',true);
+}
+function showReceiverRecovering(detail=''){
+  lastReceiverStatus='视频通道正在重新连接';
+  text('status',lastReceiverStatus);
+  text('status-detail',detail);
+  text('side-status','正在恢复画面');
+  $('side-dot').classList.toggle('connected',false);
+}
+function state(active){running=active;$('running-actions').hidden=!active;$('show-video').disabled=true;text('start',active?'应用并重新连接':'启动接收');if(!active){$('fps-fallback').hidden=true;resetPeripheralInput?.()}text('side-status',active?'接收中':'未连接');$('side-dot').classList.toggle('connected',false)}
 function selected(select,items,value,empty){
   select.replaceChildren();if(empty){const option=document.createElement('option');option.value='';option.dataset.i18n=empty;option.textContent=t(empty);select.append(option)}
   for(const item of items){const option=document.createElement('option');option.value=String(item.value);if(item.translate){option.dataset.i18n=item.label;option.textContent=t(item.label)}else{option.dataset.deviceLabel=item.label;option.dataset.annotation=item.annotation||'';option.textContent=item.label+(item.annotation?' · '+t(item.annotation):'')}select.append(option)}
@@ -93,8 +109,99 @@ async function audioDevices(request=false){
   }catch{toast('Linux未允许麦克风访问，请检查系统隐私设置')}
 }
 async function save(key,value){const request=call('save',{[key]:value});pendingSaves.add(request);let r;try{r=await request}finally{pendingSaves.delete(request)}if(!r.ok)return r;config[key]=value;if(key==='theme')theme(value==='dark'||value==='system'&&(await winplay.call('state')).dark);if(key==='language')applyLanguage();return r}
-function showPage(page){document.querySelectorAll('.nav').forEach(button=>button.classList.toggle('active',button.dataset.page===page));document.querySelectorAll('.page').forEach(node=>node.hidden=node.id!==page);$('receiver-footer').hidden=page==='about'}
+function showPage(page){if(page!=='peripheral')resetPeripheralInput?.();document.querySelectorAll('.nav').forEach(button=>button.classList.toggle('active',button.dataset.page===page));document.querySelectorAll('.page').forEach(node=>node.hidden=node.id!==page);$('receiver-footer').hidden=page==='about'||page==='donation'}
 document.querySelectorAll('.nav').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
+function bindPeripherals(initial){
+  const knob=$('knob'),face=$('knob-face'),pressButton=$('knob-press'),voice=$('voice-button'),turnStep=15;
+  let angle=0,glowTimer,pressed=null,drag=null,siriPending=false,siriUntil=0,siriTimer,suppressClick=false;
+  const client=new WinPlayPeripheralClient({send:winplay.input,focused:()=>document.hasFocus()&&!document.hidden,
+    invalidate(){reset(false);siriPending=false;clearTimeout(siriTimer)},
+    change(state){
+      if(pressed){const owner=state.selectOwner;if(owner?.source==='main'&&owner.pressId===pressed.pressId)pressed.observed=true;else if(pressed.observed)endPress(false)}
+      updateControls();
+    },
+    result(result,request){
+      if(request.command==='siri'){siriPending=false;updateControls()}
+      if(request.action==='press'&&request.down&&result.status!=='written'&&pressed?.pressId===request.pressId)endPress(false);
+    }
+  });
+  function updateControls(){const enabled=client.available();for(const id of ['knob-left','knob-right','knob-press','knob-back'])$(id).disabled=!enabled;voice.disabled=!enabled||siriPending||Date.now()<siriUntil;knob.setAttribute('aria-disabled',String(!enabled))}
+  function glow(){knob.setAttribute('data-turning','');clearTimeout(glowTimer);glowTimer=setTimeout(()=>knob.removeAttribute('data-turning'),220)}
+  function showTurn(degrees){angle=(angle+degrees)%360;face.style.transform='rotate('+angle+'deg)'}
+  function endPress(send=true){
+    const old=pressed;if(!old)return;pressed=null;knob.removeAttribute('data-pressed');pressButton.setAttribute('aria-pressed','false');
+    if(old.id!==undefined&&old.control.hasPointerCapture(old.id))old.control.releasePointerCapture(old.id);
+    if(send)client.send({command:'knob',action:'press',down:false,pressId:old.pressId},{release:true,epoch:old.epoch});
+  }
+  function beginPress(source){
+    if(pressed||!client.available())return;
+    const token={...source,pressId:client.nextPress(),epoch:client.state.epoch,observed:false};pressed=token;
+    knob.setAttribute('data-pressed','');pressButton.setAttribute('aria-pressed','true');
+    if(!client.send({command:'knob',action:'press',down:true,pressId:token.pressId}))endPress(false);
+  }
+  function sendTurn(steps){if(!client.available()||!Number.isSafeInteger(steps)||!steps)return;endPress();winplayKnobWheel.sendKnobRotation(steps,action=>client.send(action))}
+  function rotate(steps){if(!client.available())return;glow();showTurn(steps*turnStep);sendTurn(steps)}
+  function endDrag(pointerId=drag?.id){if(!drag||drag.id!==pointerId)return;drag=null;knob.removeAttribute('data-dragging');if(knob.hasPointerCapture(pointerId))knob.releasePointerCapture(pointerId)}
+  function reset(send=true){endPress(send);endDrag();clearTimeout(glowTimer);knob.removeAttribute('data-turning')}
+  resetPeripheralInput=()=>reset();
+  window.addEventListener('blur',()=>{reset();updateControls()});window.addEventListener('focus',updateControls);
+  window.addEventListener('pagehide',()=>reset());document.addEventListener('visibilitychange',()=>{if(document.hidden)reset();updateControls()});
+  voice.addEventListener('keydown',event=>{if((event.key==='Enter'||event.key===' ')&&event.repeat)event.preventDefault()});
+  voice.addEventListener('click',event=>{if(event.detail>1||!client.available()||siriPending||Date.now()<siriUntil)return;siriPending=true;siriUntil=Date.now()+250;updateControls();siriTimer=setTimeout(updateControls,260);if(!client.send({command:'siri'})){siriPending=false;updateControls()}});
+  $('knob-left').onclick=()=>rotate(-1);$('knob-right').onclick=()=>rotate(1);
+  $('knob-back').onclick=()=>{
+    if(!client.available())return;
+    endPress();
+    client.send({command:'knob',action:'back'});
+  };
+  $('knob-wheel-directions').hidden=!config.wheelAsKnob;
+  for(const key of ['wheelAsKnob','wheelReverseVertical','wheelReverseHorizontal','simulationBackEnabled']){
+    const control=$(key);control.checked=config[key];control.onchange=async()=>{control.disabled=true;try{await save(key,control.checked)}finally{control.checked=config[key];control.disabled=false;$('knob-wheel-directions').hidden=!config.wheelAsKnob}};
+  }
+  winplay.on(message=>{
+    client.receive(message);
+    if(message.type==='knob-wheel-motion'&&message.epoch===client.state.epoch&&client.state.ready&&message.steps){
+      glow();showTurn(message.steps*turnStep);
+    }
+  });
+  function pointerAngle(event,rect){const x=event.clientX-rect.left-rect.width/2,y=event.clientY-rect.top-rect.height/2;return Math.hypot(x,y)<10?null:Math.atan2(y,x)*180/Math.PI}
+  function moveDrag(event){
+    if(!drag||drag.id!==event.pointerId)return;
+    if(!client.available()||(event.pointerType==='mouse'&&!(event.buttons&1))){endDrag();return}
+    const rect=knob.getBoundingClientRect(),samples=event.getCoalescedEvents?.();
+    for(const sample of samples?.length?samples:[event]){
+      const previous=drag.angle;drag.angle=pointerAngle(sample,rect);
+      if(previous===null||drag.angle===null){drag.pending=0;continue}
+      const turn=(drag.angle-previous+540)%360-180;if(!turn)continue;
+      glow();showTurn(turn);if(drag.pending&&Math.sign(drag.pending)!==Math.sign(turn))drag.pending=0;
+      drag.pending+=turn;const steps=Math.trunc(drag.pending/turnStep);drag.pending-=steps*turnStep;sendTurn(steps);
+    }
+  }
+  knob.addEventListener('pointerdown',event=>{if(event.button!==0||drag||!client.available())return;knob.focus({preventScroll:true});knob.setPointerCapture(event.pointerId);drag={id:event.pointerId,angle:pointerAngle(event,knob.getBoundingClientRect()),pending:0};knob.setAttribute('data-dragging','')});
+  knob.addEventListener('pointermove',moveDrag);
+  knob.addEventListener('pointerup',event=>{if(event.button!==0)return;if(drag?.id===event.pointerId)moveDrag({...event,pointerId:event.pointerId,pointerType:event.pointerType,buttons:1,clientX:event.clientX,clientY:event.clientY});endDrag(event.pointerId)});
+  for(const name of ['pointercancel','lostpointercapture'])knob.addEventListener(name,event=>endDrag(event.pointerId));
+  knob.addEventListener('keydown',event=>{if(event.key==='ArrowRight'||event.key==='ArrowUp'){event.preventDefault();rotate(1)}else if(event.key==='ArrowLeft'||event.key==='ArrowDown'){event.preventDefault();rotate(-1)}});
+  for(const control of [knob,pressButton]){
+    control.addEventListener('keydown',event=>{if(event.key!==' '&&event.key!=='Enter')return;event.preventDefault();suppressClick=true;if(!event.repeat)beginPress({control,key:event.key})});
+    control.addEventListener('keyup',event=>{if(event.key!==' '&&event.key!=='Enter')return;event.preventDefault();if(pressed?.control===control&&pressed.key===event.key)endPress();setTimeout(()=>suppressClick=false,0)});
+    control.addEventListener('blur',()=>{if(pressed?.control===control)endPress()});
+  }
+  pressButton.setAttribute('aria-pressed','false');
+  pressButton.addEventListener('pointerdown',event=>{if(event.button!==0||pressed||!client.available())return;pressButton.setPointerCapture(event.pointerId);beginPress({control:pressButton,id:event.pointerId})});
+  pressButton.addEventListener('pointermove',event=>{if(event.pointerType==='mouse'&&!(event.buttons&1)&&pressed?.id===event.pointerId)endPress()});
+  for(const name of ['pointerup','pointercancel','lostpointercapture'])pressButton.addEventListener(name,event=>{if(pressed?.id===event.pointerId&&(name!=='pointerup'||event.button===0))endPress()});
+  window.addEventListener('mouseup',event=>{if(event.button===0){if(pressed?.id!==undefined)endPress();endDrag()}});
+  pressButton.addEventListener('click',event=>{if(event.detail!==0||pressed||suppressClick)return;beginPress({control:pressButton});endPress()});
+  updateControls();client.update(initial);
+}
+const donationMethods={wechat:'微信支付',alipay:'支付宝',alipayhk:'AlipayHK'};
+document.querySelectorAll('.donation-code').forEach(button=>button.addEventListener('click',()=>{
+  const method=button.dataset.method;if(!Object.hasOwn(donationMethods,method))return;
+  text('donation-title',donationMethods[method]);const img=$('donation-image');img.src='donation/'+method+'.jpg';img.dataset.i18nAlt=donationMethods[method]+'收款码';img.alt=t(img.dataset.i18nAlt);$('donation-dialog').showModal();
+}));
+$('donation-close').onclick=()=>$('donation-dialog').close();
+$('donation-paypal').onclick=()=>call('open-donation-paypal');
 function format(ms){const seconds=Math.max(0,Math.floor((ms||0)/1000));return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0')}
 function metadata(s,artChanged){
   playing=s;if(artChanged){if(artUrl)URL.revokeObjectURL(artUrl);artUrl=s.artwork?.length?URL.createObjectURL(new Blob([new Uint8Array(s.artwork)],{type:s.artwork[0]===137?'image/png':'image/jpeg'})):'';$('artwork').hidden=!artUrl;if(artUrl)$('artwork').src=artUrl;else $('artwork').removeAttribute('src')}
@@ -103,7 +210,7 @@ function metadata(s,artChanged){
 }
 function position(ms){$('seek').value=Math.min(playing.durationMs||1,ms||0);$('progress').textContent=format(ms)+' / '+format(playing.durationMs);if(navigator.mediaSession&&playing.durationMs>0){try{navigator.mediaSession.setPositionState({duration:playing.durationMs/1000,position:Math.min(playing.durationMs/1000,Math.max(0,(ms||0)/1000)),playbackRate:1})}catch{}}}
 function renderLogs(){if(logs.length>1000)logs.splice(0,logs.length-1000);if(logs.length)literal('logs',logs.slice(-100).join('\n'));else text('logs','暂无日志');$('open-log').disabled=!logs.length}
-function diagnosticLine(item){return new Date(item.time||Date.now()).toLocaleTimeString()+'  '+item.status+(item.detail?'\n'+item.detail:'')}
+function diagnosticLine(item){const elapsed=Number.isFinite(item.elapsedMs)?'  [+'+(item.elapsedMs/1000).toFixed(3)+'s]':'';return new Date(item.time||Date.now()).toLocaleTimeString()+elapsed+'  '+item.status+(item.detail?'\n'+item.detail:'')}
 function renderUpdates(){
   const value=updateState||{};$('automatic-updates').checked=value.automatic!==false;$('check-updates').disabled=!!value.checking;text('check-updates',value.checking?'正在检查更新…':'检查更新');
   text('update-status',value.status||'尚未检查更新');
@@ -114,6 +221,8 @@ function renderUpdates(){
 function renderMediaFormat(){if(!mediaFormat)return;const o=mediaFormat;literal('actual-media-format',(o.codec==='pcm'?'PCM/16-bit':o.codec==='aac-lc'?'AAC-LC':o.codec.toUpperCase())+' · '+o.clockRate/1000+'kHz · '+formatText('{channels}声道',{channels:o.channels}))}
 function result(id,source,detail=''){text(id,source);const node=$(id);node._resultDetail=detail;if(detail)node.textContent+='\n'+resultDetail(detail);node.hidden=!source&&!detail}
 winplay.on(message=>{
+  if(message.type==='peripheral-state'&&(!peripheralSnapshot||message.sequence>peripheralSnapshot.sequence))peripheralSnapshot=message;
+  const failure=/失败|拒绝|未建立|超时|无法|没有检测|请选择|异常|错误|已断开/;
   if(message.type==='display-capabilities'&&config){++displayRequest;applyDisplayCapabilities(message)}
   if(message.type==='language'){locale=message.locale||locale;if(config){config.language=message.language||'system';$('language').value=config.language;applyLanguage()}}
   if(message.type==='updates'){updateState=message.updates||{};renderUpdates()}
@@ -124,20 +233,35 @@ winplay.on(message=>{
   if(message.type==='lan-guide'){text('lan-guide','电脑正在使用以太网。请在iPhone上打开“设置→Wi-Fi”，手动加入“{ssid}”，输入该Wi-Fi的密码。若已连接，请保持连接并等待CarPlay画面，无需反复点击启动接收。',{ssid:message.ssid});$('lan-guide').hidden=false}
   if(message.type==='starting'||message.type==='started'){lastReceiverStatus='';state(true);if(config)window.winplayAudio?.prepare(config).catch(()=>{})}
   if(message.type==='requested-fps'){$('fps-fallback').hidden=message.attempt>=message.requested;text('fps-fallback','当前已从{requested}fps回退至{attempt}fps',{requested:message.requested,attempt:message.attempt})}
-  if(message.type==='status'||message.type==='diagnostic'){if(message.type==='status'){lastReceiverStatus=message.status+' '+(message.detail||'');text('status',message.status);text('status-detail',message.detail||'')}logs.push(diagnosticLine(message));renderLogs()}
-  if(message.type==='connected'){$('lan-guide').hidden=true;lastReceiverStatus='正在接收CarPlay视频';text('status',lastReceiverStatus);text('status-detail','');text('side-status','已收到视频')}
+  if(message.type==='status'||message.type==='diagnostic'){
+    if(message.type==='status'){
+      const detail=message.detail||'';
+      const summary=(message.status+' '+detail).trim();
+      if(message.status==='正在接收CarPlay视频'){
+        if(running)showReceiverConnected();
+      }else if(message.status==='视频通道正在重新连接'&&running){
+        showReceiverRecovering(detail);
+      }else if(failure.test(summary)||!['CarPlay已连接','视频通道正在重新连接'].includes(lastReceiverStatus)){
+        lastReceiverStatus=summary;text('status',message.status);text('status-detail',detail);
+      }
+    }
+    logs.push(diagnosticLine(message));renderLogs();
+  }
+  if(message.type==='connected'&&running)showReceiverConnected();
   if(message.type==='stopped'){
     $('lan-guide').hidden=true;
-    const failure=/失败|拒绝|未建立|超时|无法|没有检测|请选择|异常|已断开/.test(lastReceiverStatus);state(false);metadata({title:'',artist:'',album:'',playing:false,canSeek:false,durationMs:0,positionMs:0},true);
+    const failed=failure.test(lastReceiverStatus);state(false);metadata({title:'',artist:'',album:'',playing:false,canSeek:false,durationMs:0,positionMs:0},true);
     if(navigator.mediaSession){navigator.mediaSession.metadata=null;navigator.mediaSession.playbackState='none';for(const action of ['play','pause','previoustrack','nexttrack','seekto']){try{navigator.mediaSession.setActionHandler(action,null)}catch{}}}
-    if(!failure){text('status','接收已停止');text('status-detail','可以重新启动接收。')}mediaFormat=undefined;text('actual-media-format','等待iPhone协商');
+    if(!failed){lastReceiverStatus='';text('status','接收已停止');text('status-detail','可以重新启动接收。')}mediaFormat=undefined;text('actual-media-format','等待iPhone协商');
   }
   if(message.type==='metrics'){$('show-video').disabled=!(running&&message.decodedWidth);$('metric-request').textContent=message.requested+'fps';$('metric-attempt').textContent=running?message.attempt+'fps':'—';$('metric-received').textContent=running?message.receivedFps.toFixed(1)+'fps':'—';$('metric-decoded').textContent=running?(message.decodedFps||0).toFixed(1)+'fps':'—';if(message.decodedWidth)text('video-size','实际解码尺寸：{width}×{height}',{width:message.decodedWidth,height:message.decodedHeight})}
   if(message.type==='audio-config'&&message.opts.media){mediaFormat=message.opts;renderMediaFormat()}
   if(message.type==='now-playing')metadata(message.state,message.artChanged);if(message.type==='position')position(message.positionMs);window.winplayAudio?.handle(message);
 });
 (async()=>{
-  const r=await call('state');if(!r.ok)return;config=r.settings;config.language=config.language||'system';locale=r.locale||navigator.language;resolutionChoice=config.resolutionMode;updateState=r.updates||{};theme(r.dark);state(r.running);$('show-video').disabled=!(r.running&&r.stats?.decodedWidth);$('version').textContent=$('about-version').textContent=r.version;literal('architecture',r.architecture||'x64');
+  const r=await call('state');if(!r.ok)return;config=r.settings;config.language=config.language||'system';locale=r.locale||navigator.language;resolutionChoice=config.resolutionMode;updateState=r.updates||{};theme(r.dark);state(r.running);$('show-video').disabled=!(r.running&&r.stats?.decodedWidth);$('about-version').textContent=r.version;literal('architecture',r.architecture||'x64');
+  if(r.recoveringVideo&&running)showReceiverRecovering();
+  else if(r.connected&&running)showReceiverConnected();
   for(const item of r.diagnostics||[])logs.push(diagnosticLine(item));renderLogs();text('auth-status',r.auth?'文件已就绪，等待iPhone验证':'缺少文件');
   bindNetworkEditing();
   for(const key of ['ssid','password','channel','fps','theme','closeBehavior','language']){$(key).value=config[fieldKey(key)];$(key).addEventListener('change',()=>save(fieldKey(key),['channel','fps'].includes(key)?Number($(key).value):$(key).value))}
@@ -152,7 +276,7 @@ winplay.on(message=>{
   $('width').oninput=$('height').oninput=()=>{$('request-pixels').textContent=($('width').value||'—')+'×'+($('height').value||'—')};
   $('width').onchange=$('height').onchange=()=>saveDisplay({width:Number($('width').value),height:Number($('height').value)});$('fullScreen').onchange=()=>saveDisplay({fullScreen:$('fullScreen').checked});$('displayId').onchange=()=>{const item=displayItems.find(d=>d.id===Number($('displayId').value));if(item){$('strictPixels').disabled=true;$('strictPixels').checked=false;for(const option of $('resolutionPreset').options)if(option.value==='native')option.disabled=true;saveDisplay({displayId:item.id})}};
   $('start').onclick=async()=>{const active=running;$('start').disabled=true;try{const saved=await Promise.all([...pendingSaves]);if(displayError){showPage('display');result('display-error',displayError);return}if(saved.some(value=>!value.ok&&value.code!=='display-save-superseded'))return;await window.winplayAudio.prepare(config);await call(active?'restart':'start')}finally{$('start').disabled=false}};$('stop').onclick=()=>call('stop');$('show-video').onclick=()=>call('show-video');
-  $('audioEnabled').checked=config.audioEnabled!==false;$('audioEnabled').onchange=()=>save('audioEnabled',$('audioEnabled').checked);$('open-auth').onclick=()=>call('open-auth');$('open-log').onclick=()=>call('open-log');
+  $('audioEnabled').checked=config.audioEnabled!==false;$('audioEnabled').onchange=()=>save('audioEnabled',$('audioEnabled').checked);$('open-auth').onclick=()=>call('open-auth');$('open-log').onclick=()=>call('open-log');bindPeripherals(peripheralSnapshot&&peripheralSnapshot.sequence>(r.peripheral?.sequence??-1)?peripheralSnapshot:r.peripheral);
   $('autoReconnect').checked=config.autoReconnect===true;$('autoReconnect').onchange=()=>save('autoReconnect',$('autoReconnect').checked);
   $('refresh-status').onclick=async()=>{const value=await call('state');if(value.ok){text('auth-status',value.auth?'文件已就绪，等待iPhone验证':'缺少文件');logs.length=0;for(const item of value.diagnostics||[])logs.push(diagnosticLine(item));renderLogs();updateState=value.updates||updateState;renderUpdates()}};
   $('hotspot-settings').onclick=()=>call(config.wirelessMode==='lan'?'settings-location':'settings-hotspot');$('bluetooth-settings').onclick=()=>call('settings-bluetooth');$('refresh-bt').onclick=bluetooth;$('refresh-network').onclick=networks;$('refresh-displays').onclick=displays;$('refresh-audio').onclick=()=>audioDevices(true);

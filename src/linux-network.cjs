@@ -6,8 +6,10 @@ const {execFile}=require('node:child_process');
 const NM=['--colors','no','--terse','--escape','yes'];
 const DEVICE_FIELDS='GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CON-UUID,GENERAL.IS-SOFTWARE,GENERAL.PRODUCT,IP4.GATEWAY,IP4.ROUTE,IP6.GATEWAY,IP6.ROUTE';
 const PROFILE_FIELDS='connection.id,connection.uuid,connection.interface-name,connection.timestamp,802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless.channel,ipv4.method';
+const PASSWORD_FIELDS='802-11-wireless-security.key-mgmt,802-11-wireless-security.psk';
 const MAC=/^[\da-f]{2}(?::[\da-f]{2}){5}$/i;
 const uuidPattern=/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const activePathPattern=/^\/org\/freedesktop\/NetworkManager\/ActiveConnection\/\d+$/;
 function splitEscaped(line){
  const values=[''];let escaped=false;
  for(const character of line){if(escaped){values[values.length-1]+=character;escaped=false}else if(character==='\\')escaped=true;else if(character===':')values.push('');else values[values.length-1]+=character}
@@ -31,11 +33,16 @@ function parseDevices(output){
  });
 }
 function parseProfiles(output){
- return String(output).split(/\r?\n/).filter(Boolean).map(splitEscaped).map(([uuid,type,active,device])=>({uuid,type,active:active==='yes',device})).filter(profile=>uuidPattern.test(profile.uuid)&&['802-11-wireless','wifi'].includes(profile.type));
+ return String(output).split(/\r?\n/).filter(Boolean).map(splitEscaped).map(([uuid,type,active,device,activePath])=>({uuid,type,active:active==='yes',device,...(activePathPattern.test(activePath||'')?{activePath}:{})})).filter(profile=>uuidPattern.test(profile.uuid)&&['802-11-wireless','wifi'].includes(profile.type));
 }
 function parseProfile(output,profile={}){
  const value=properties(output);
  return {...profile,id:value['connection.id']||'',uuid:value['connection.uuid']||profile.uuid,interfaceName:profile.device||value['connection.interface-name']||'',timestamp:Number(value['connection.timestamp'])||0,ssid:value['802-11-wireless.ssid'],mode:value['802-11-wireless.mode'],channel:Number(value['802-11-wireless.channel'])||0,method:value['ipv4.method']};
+}
+function savedPassword(output){
+ const values=properties(output),kind=values['802-11-wireless-security.key-mgmt'],value=values['802-11-wireless-security.psk'];
+ if(!['wpa-psk','sae'].includes(kind)||!value||value==='--'||value.includes('\0'))return {ok:false,code:'PASSWORD_UNAVAILABLE',error:'该网络没有可读取的已保存共享密码，请在系统网络设置中核对后手动填写'};
+ return {ok:true,password:value};
 }
 function commandFailure(file,error,output,signal){
  const dependency=file==='nmcli'?'NetworkManager':'BlueZ';
@@ -57,8 +64,8 @@ function createLinuxNetwork({execute=execFile,now=Date.now}={}){
   const deadline=now()+Math.max(1,options.timeoutMs??8000);
   return (file,args)=>run(file,args,{signal:options.signal,timeoutMs:Math.max(1,deadline-now())});
  }
- async function profileList(query,active=false){
-  const result=await query('nmcli',[...NM,'--fields','UUID,TYPE,ACTIVE,DEVICE','connection','show',...(active?['--active']:[])]);
+ async function profileList(query,active=false,trackInstance=false){
+  const result=await query('nmcli',[...NM,'--fields',`UUID,TYPE,ACTIVE,DEVICE${trackInstance?',ACTIVE-PATH':''}`,'connection','show',...(active?['--active']:[])]);
   return result.ok?{ok:true,profiles:parseProfiles(result.output)}:result;
  }
  async function profileDetails(query,profile){
@@ -66,11 +73,9 @@ function createLinuxNetwork({execute=execFile,now=Date.now}={}){
   return result.ok?{ok:true,profile:parseProfile(result.output,profile)}:result;
  }
  async function password(query,profile){
-  const result=await query('nmcli',[...NM,'--show-secrets','--mode','multiline','--fields','802-11-wireless-security.key-mgmt,802-11-wireless-security.psk','connection','show','uuid',profile.uuid]);
+  const result=await query('nmcli',[...NM,'--show-secrets','--mode','multiline','--fields',PASSWORD_FIELDS,'connection','show','uuid',profile.uuid]);
   if(!result.ok)return result;
-  const values=properties(result.output),kind=values['802-11-wireless-security.key-mgmt'],value=values['802-11-wireless-security.psk'];
-  if(!['wpa-psk','sae'].includes(kind)||!value||value==='--'||value.includes('\0'))return {ok:false,code:'PASSWORD_UNAVAILABLE',error:'该网络没有可读取的已保存共享密码，请在系统网络设置中核对后手动填写'};
-  return {ok:true,password:value};
+  return savedPassword(result.output);
  }
  async function readLinuxNetworkMetadata(options={}){
   const started=now(),query=request(options);
@@ -119,21 +124,43 @@ function createLinuxNetwork({execute=execFile,now=Date.now}={}){
   return {ok:true,ssid:profile.ssid,state:profile.active?'On':'Off',channel:profile.channel,interfaceName:profile.interfaceName,...(saved.ok?{password:saved.password}:{passwordError:saved.error,passwordCode:saved.code})};
  }
  async function readLinuxWlan(op,ssid,options={}){
-  if(!['read-network','read-password'].includes(op))throw Error('无线读取操作无效');
-  if(op==='read-password'&&(typeof ssid!=='string'||!ssid.trim()||Buffer.byteLength(ssid)>32||ssid.includes('\0')))throw Error('请先填写有效SSID');
+  if(!['read-network','read-password','read-current'].includes(op))throw Error('无线读取操作无效');
+  if(op==='read-password'&&(typeof ssid!=='string'||!ssid||Buffer.byteLength(ssid)>32||ssid.includes('\0')))throw Error('请先填写有效SSID');
   const query=request(options);
-  const list=await profileList(query,true);if(!list.ok)return list;
-  const selected=list.profiles.filter(profile=>!options.interfaceName||profile.device===options.interfaceName);
+  const changed=()=>({ok:false,code:'WIFI_CONNECTION_CHANGED',error:'读取当前网络失败，请确认已连接Wi-Fi并允许系统读取网络信息'});
+  // An active object's path identifies this particular activation, even when a
+  // saved UUID is reused after disconnection. Never mix fields across them.
+  const list=await profileList(query,true,true);if(!list.ok)return list;
+  const selected=list.profiles.filter(profile=>profile.active&&profile.device&&(!options.interfaceName||profile.device===options.interfaceName));
   const details=await Promise.all(selected.map(profile=>profileDetails(query,profile)));
   const profiles=details.filter(result=>result.ok&&result.profile.mode!=='ap'&&result.profile.mode!=='mesh'&&result.profile.mode!=='adhoc').map(result=>result.profile);
   const profile=profiles.find(profile=>(op!=='read-password'||profile.ssid===ssid)&&(!options.profileName||profile.uuid===options.profileName||profile.id===options.profileName));
   if(!profile){const failure=details.find(result=>!result.ok);return failure||{ok:false,code:'WIFI_NOT_CONNECTED',error:'未检测到所选网卡上已连接的Wi-Fi，请先连接无线网络后重试'}};
-  if(op==='read-password')return password(query,profile);
   if(!profile.ssid||Buffer.byteLength(profile.ssid)>32||profile.ssid.includes('\0'))return {ok:false,code:'WIFI_INFORMATION_INVALID',error:'无法读取当前Wi-Fi名称，请在系统网络设置中核对后手动填写'};
+  if(!profile.activePath||!list.profiles.some(active=>active.uuid===profile.uuid&&active.device===profile.interfaceName&&active.activePath===profile.activePath))return changed();
+  const includePassword=op==='read-password'||op==='read-current'&&options.includePassword!==false;
+  let saved;
+  if(includePassword){
+   // Read the selected active profile's name and password together. A failed
+   // permission check remains a partial metadata result; it does not prompt for
+   // elevation or inspect any other saved connection's secrets.
+   const credentials=await query('nmcli',[...NM,'--show-secrets','--mode','multiline','--fields',`${PROFILE_FIELDS},${PASSWORD_FIELDS}`,'connection','show','--active','apath',profile.activePath]);
+   if(credentials.ok){
+    const fields=properties(credentials.output);
+    if(fields['connection.uuid']!==profile.uuid||fields['802-11-wireless.ssid']!==profile.ssid||fields['802-11-wireless.mode']!==profile.mode)return changed();
+    saved=savedPassword(credentials.output);
+   }else saved=credentials;
+  }
   const accessPoints=await query('nmcli',[...NM,'--fields','IN-USE,SSID,CHAN,BSSID','device','wifi','list','ifname',profile.interfaceName,'--rescan','no']);
-  const accessPoint=accessPoints.ok?accessPoints.output.split(/\r?\n/).filter(Boolean).map(splitEscaped).find(([used,network])=>used==='*'&&network===profile.ssid):undefined;
-  const channel=Number(accessPoint?.[2])||profile.channel;
-  return {ok:true,ssid:profile.ssid,interfaceName:profile.interfaceName,profileName:profile.uuid,channel,...(MAC.test(accessPoint?.[3]||'')?{bssid:accessPoint[3].toUpperCase()}:{}),...(!accessPoints.ok?{warning:'当前Wi-Fi已读取，但无法读取接入点信道和BSSID'}:{})};
+  const currentAccessPoints=accessPoints.ok?accessPoints.output.split(/\r?\n/).filter(Boolean).map(splitEscaped).filter(([used])=>used==='*'):[];
+  if(currentAccessPoints.length>1||currentAccessPoints.length===1&&currentAccessPoints[0][1]!==profile.ssid)return changed();
+  // A channel stored in the profile is not necessarily the radio's channel.
+  // If NM cannot report the active AP, leave it unknown for manual entry.
+  const accessPoint=currentAccessPoints[0],channel=Number(accessPoint?.[2])||0;
+  const checked=await profileList(query,true,true);if(!checked.ok)return checked;
+  if(!checked.profiles.some(active=>active.active&&active.uuid===profile.uuid&&active.device===profile.interfaceName&&active.activePath===profile.activePath))return changed();
+  if(op==='read-password')return saved;
+  return {ok:true,ssid:profile.ssid,interfaceName:profile.interfaceName,profileName:profile.uuid,channel,...(MAC.test(accessPoint?.[3]||'')?{bssid:accessPoint[3].toUpperCase()}:{}),...(saved?.ok?{password:saved.password}:{}),...(!accessPoint?{warning:'当前Wi-Fi已读取，但无法读取接入点信道和BSSID'}:{})};
  }
  async function listBluetoothDevices(options={}){
   const query=request({...options,timeoutMs:options.timeoutMs??12000}),clean=value=>String(value).replace(/\x1b\[[0-9;]*[A-Za-z]/g,'');

@@ -4,12 +4,12 @@ function receiver(readWlan,waitForNetwork=async()=>({ok:true,name:'Wi-Fi',item:{
  const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
  const config={wirelessMode:'lan',lanSsid:'Public Test',lanPassword:'public-fixture',lanChannel:6,lanNetworkInterface:'Wi-Fi',lanAccessPointMac:'02:00:00:00:00:01',targetBluetooth:'02:00:00:00:00:02'};
  const messages=[],logs=[],events=[];
- const context={linux:false,running:false,settings:config,connectionEpoch:0,retiringReceiver:undefined,passiveReconnect:{cancel(){}},app:{getVersion:()=> '1.2.2'},os:{release:()=> 'test'},process:{arch:'x64'},AbortController,resolveConnectionSettings,refreshLanParameters,readCurrentNetwork:(mode,options)=>mode==='hotspot'?readHotspot(options):readWlan('read-network',undefined,options),
+ const context={linux:false,closing:false,running:false,settings:config,connectionEpoch:0,retiringReceiver:undefined,passiveReconnect:{cancel(){}},app:{getVersion:()=> '1.2.2'},os:{release:()=> 'test'},process:{arch:'x64'},AbortController,resolveConnectionSettings,refreshLanParameters,readCurrentNetwork:(mode,options)=>mode==='hotspot'?readHotspot(options):readWlan('read-network',undefined,options),
   selectedDisplay:()=>({}),displayPixels:()=>({}),videoSize:()=>({width:1280,height:720}),validateSettings:()=>{},
   send:type=>events.push(type),updateTray:()=>{},createVideo:()=>events.push('create-video'),log:(status,detail)=>logs.push({status,detail}),
   stopped:()=>{context.running=false;events.push('stopped')},
   require:()=>({waitForNetwork}),
-  worker:()=>({on:()=>{},send:message=>messages.push(message)})};
+  peripheralInput:{setWorker(){}},worker:()=>({on:()=>{},send:message=>messages.push(message)})};
  vm.createContext(context);vm.runInContext(source.slice(source.indexOf('async function start('),source.indexOf('\nfunction validateSettings(')),context);
  return {context,config,messages,logs,events};
 }
@@ -119,4 +119,15 @@ test('simultaneous Linux starts sharing a monitor refresh launch only one receiv
  const refresh=new Promise(resolve=>finish=resolve);r.context.refreshDisplayCapabilities=()=>refresh;
  const first=r.context.start(),second=r.context.start();finish();await Promise.all([first,second]);
  assert.equal(r.messages.length,1);
+});
+
+test('disabling automatic reconnect while Linux display information is loading cancels the retry',async()=>{
+ const r=receiver(async()=>({ok:false}));r.context.linux=true;r.config.autoReconnect=true;r.context.passiveReconnect.active=true;let finish;
+ r.context.refreshDisplayCapabilities=()=>new Promise(resolve=>finish=resolve);
+ const pending=r.context.start({...r.config},true);r.config.autoReconnect=false;r.context.passiveReconnect.active=false;finish();await pending;
+ assert.equal(r.messages.length,0);assert.equal(r.events.includes('starting'),false);
+});
+test('a verified Wi-Fi connection change does not use stale saved credentials',async()=>{
+ const r=receiver(async()=>({ok:false,code:'WIFI_CONNECTION_CHANGED'}));
+ await assert.rejects(r.context.start(),/当前Wi-Fi与配置不一致/);assert.equal(r.messages.length,0);
 });

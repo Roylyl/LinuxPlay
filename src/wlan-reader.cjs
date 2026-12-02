@@ -47,7 +47,10 @@ function createCurrentNetworkReader({wlan=readWlan,hotspot=readHotspotConfigurat
    if(warnings.length)result.warning=warnings.join('；');
    return result;
   }
-  let current;try{current=await wlan('read-network',undefined,{interfaceName})}catch{}
+  // Linux reads an active connection snapshot. The exact interface, UUID,
+  // activation path, radio metadata and optional credential are checked once
+  // together, matching the native WLAN snapshot contract in WinPlay.
+  let current;try{current=await (platform==='linux'?wlan('read-current',undefined,{interfaceName,includePassword}):wlan('read-network',undefined,{interfaceName}))}catch{}
   if(!current?.ok)return {ok:false,mode,error:platform==='linux'?(current?.error||'读取当前网络失败，请确认已连接Wi-Fi并允许系统读取网络信息'):'读取当前网络失败，请确认已连接Wi-Fi并允许系统读取网络信息',passwordRead:false,...(typeof current?.code==='number'||platform==='linux'&&current?.code!==undefined?{code:current.code}:{})};
   const result={ok:true,mode,ssid:current.ssid,passwordRead:false},warnings=[];
   if(current.interfaceName)result.interfaceName=current.interfaceName;
@@ -55,7 +58,9 @@ function createCurrentNetworkReader({wlan=readWlan,hotspot=readHotspotConfigurat
   else warnings.push('无法读取当前Wi-Fi信道，已保留现有信道设置');
   if(typeof current.bssid==='string'&&/^[\da-f]{2}(:[\da-f]{2}){5}$/i.test(current.bssid)&&current.bssid!=='00:00:00:00:00:00')result.bssid=current.bssid.toUpperCase();
   if(includePassword){
-   let saved;try{saved=await wlan('read-password',current.ssid,{interfaceName:current.interfaceName,profileName:current.profileName})}catch{}
+   let saved;
+   if(platform==='linux')saved=current;
+   else try{saved=await wlan('read-password',current.ssid,{interfaceName:current.interfaceName,profileName:current.profileName})}catch{}
    if(saved?.ok&&typeof saved.password==='string'&&saved.password){result.password=saved.password;result.passwordRead=true}
    else warnings.push('当前网络已读取，但无法读取已保存密码，请确认共享密码后手动填写');
   }

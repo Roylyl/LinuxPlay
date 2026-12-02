@@ -2,12 +2,13 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 
 function receiverEvents(){
  const source=fs.readFileSync(require.resolve('../src/ui/app.js'),'utf8');
- const start=source.indexOf('winplay.on(message=>{'),end=source.indexOf('\n(async()=>{',start);
+ const start=source.indexOf('\nwinplay.on(message=>{')+1,end=source.indexOf('\n(async()=>{',start);
+ assert.ok(start>0&&end>start);
  const values={},nodes={};let receive;
- const context={lastReceiverStatus:'',running:false,config:undefined,window:{},navigator:{},logs:[],
+ const context={lastReceiverStatus:'',running:false,config:undefined,window:{},navigator:{},logs:[],resetPeripheralInput:undefined,
   winplay:{on:fn=>receive=fn},$:id=>nodes[id]??={classList:{toggle:(name,enabled)=>{nodes[id][name]=enabled}}},text:(id,value)=>values[id]=value,
   metadata:()=>{},diagnosticLine:message=>message.status,renderLogs:()=>{}};
- vm.runInNewContext(source.match(/^function state\(active\).*$/m)[0]+'\n'+source.slice(start,end),context);
+ vm.runInNewContext(source.match(/^function showReceiverConnected\(\)[\s\S]*?^function state\(active\).*$/m)[0]+'\n'+source.slice(start,end),context);
  return {receive,values,nodes};
 }
 
@@ -28,17 +29,28 @@ test('starting a new attempt clears the previous failure before a normal stop',(
 });
 
 test('video arrival updates both connection indicators and later handshake diagnostics do not overwrite it',()=>{
- const {receive,values}=receiverEvents();
+ const {receive,values,nodes}=receiverEvents();
+ receive({type:'starting'});
+ assert.equal(nodes['side-dot'].connected,false);
  receive({type:'status',status:'已发送CarPlay参数，等待iPhone网络连接'});
  receive({type:'connected'});
- receive({type:'diagnostic',status:'已发送CarPlay参数，等待iPhone网络连接'});
- assert.equal(values.status,'正在接收CarPlay视频');
- assert.equal(values['side-status'],'已收到视频');
+ receive({type:'status',status:'已发送CarPlay参数，等待iPhone网络连接'});
+ assert.equal(values.status,'CarPlay已连接');
+ assert.equal(values['side-status'],'CarPlay已连接');
+ assert.equal(nodes['side-dot'].connected,true);
  assert.equal(values['status-detail'],'');
  receive({type:'status',status:'视频通道正在重新连接'});
  assert.equal(values.status,'视频通道正在重新连接');
+ assert.equal(values['side-status'],'正在恢复画面');
+ assert.equal(nodes['side-dot'].connected,false);
+ receive({type:'status',status:'正在接收CarPlay视频'});
+ assert.equal(values.status,'CarPlay已连接');
+ assert.equal(values['side-status'],'CarPlay已连接');
+ assert.equal(nodes['side-dot'].connected,true);
  receive({type:'stopped'});
+ receive({type:'connected'});
  assert.equal(values.status,'接收已停止');
+ assert.equal(values['side-status'],'未连接');
 });
 
 test('Wi-Fi disconnection closes the old video and preserves the reason, with optional reconnection',()=>{
@@ -49,6 +61,7 @@ test('Wi-Fi disconnection closes the old video and preserves the reason, with op
   ui.receive({type:'starting'});ui.receive({type:'connected'});
   const context={settings:{autoReconnect},closing:false,sessionEstablished:true,reconnectConfig:{},engine:{},running:true,videoReady:true,videoDecoded:true,pendingFrames:[Buffer.from('old frame')],lastConfig:{},pendingVideoSettings:{},stats:{requested:60,attempt:60,receivedFps:60,decodedFps:60,decodedWidth:1280,decodedHeight:720},
    video:{isDestroyed:()=>false,destroy:()=>events.push('video-destroyed')},updateTray:()=>{},retire:()=>events.push('receiver-retired'),
+   peripheralInput:{setWorker(){}},resetVideoInput(){},
    log:(status,detail)=>ui.receive({type:'status',status,detail}),send:(type,fields)=>{events.push(type);ui.receive({type,...fields})},
    passiveReconnect:{active:false,retry:()=>{events.push('retry');ui.receive({type:'reconnect-wait'})}}};
   vm.createContext(context);vm.runInContext(lifecycle,context);

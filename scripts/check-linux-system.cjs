@@ -18,4 +18,4 @@ report(!!process.env.DBUS_SESSION_BUS_ADDRESS,'会话D-Bus','系统媒体控件�
 const xrandr=run('xrandr',['--version']);
 report(!xrandr.error&&xrandr.status===0,'xrandr显示信息','严格物理像素模式需要xrandr；Debian/Ubuntu可安装x11-xserver-utils');
 if(missing){console.error(`缺少${missing}项必需组件，请按README安装后重试。`);process.exitCode=1;}
-else console.log('必需工具已就绪。请在系统蓝牙设置中配对iPhone，并准备热点或共用局域网。');
+else console.log('必需工具已就绪。无线模式请先配对iPhone并准备热点或共用局域网。');

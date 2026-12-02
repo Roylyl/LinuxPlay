@@ -5,7 +5,7 @@ function windowStub(){
  const win={calls,events,resizable:false,destroyed:false,videoAspectRatio:16/9,
   isDestroyed(){return this.destroyed},isMinimized:()=>false,
   getNativeWindowHandle:()=>({readBigUInt64LE:()=>123n}),
-  setResizable(value){this.resizable=value;calls.push(['resizable',value])},
+  setResizable(value){this.resizable=value;calls.push(['resizable',value])},setAspectRatio(ratio){calls.push(['aspect',ratio])},
   getBounds:()=>({...bounds}),getContentSize:()=>[bounds.width,bounds.height-30],
   setContentSize(width,height){bounds={...bounds,width,height:height+30};calls.push(['content',width,height])},
   setBounds(value){bounds={...value};calls.push(['bounds',{...value}])},
@@ -21,7 +21,7 @@ function fixture(strictPixels=false){
   execFile:(_file,args,_options,callback)=>processes.push({args,callback}),
   log:(...args)=>logs.push(args),stop(){context.stops++}
  };
- vm.createContext(context);vm.runInContext(source.slice(source.indexOf('function setVideoPixels('),source.indexOf('// Apply one client-area ratio constraint')),context);
+ vm.createContext(context);vm.runInContext(source.slice(source.indexOf('function applyVideoFrame('),source.indexOf('// Apply one client-area ratio constraint')),context);
  return {context,win,processes,logs,start:()=>context.setVideoPixels()};
 }
 function failHelper(h,stage){

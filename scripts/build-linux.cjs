@@ -18,7 +18,7 @@ if(python.error||python.status!==0)throw new Error((python.stderr||python.error?
 
 const directory=path.join(root,'build','native');
 fs.mkdirSync(directory,{recursive:true});
-for(const name of ['WinPlay.Platform.exe','WinPlay.Media.exe'])fs.rmSync(path.join(directory,name),{force:true});
+for(const name of ['WinPlay.Platform.exe','WinPlay.Media.exe','LinuxPlay.Wired','LinuxPlay.PrivateMux'])fs.rmSync(path.join(directory,name),{force:true});
 const target=path.join(directory,'LinuxPlay.Platform');
 fs.copyFileSync(path.join(root,'native','linux-platform.py'),target);
 fs.chmodSync(target,0o755);

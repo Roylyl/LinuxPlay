@@ -33,6 +33,18 @@ test('current LAN password lookup uses the same interface and actual profile ali
  assert.deepEqual(result,{ok:true,mode:'lan',ssid:'PUBLIC-LAN',passwordRead:true,interfaceName:'Wi-Fi 2',channel:44,bssid:'02:AB:00:00:00:04',password:'public-lan-only'});
 });
 
+test('Linux LAN current reader requests one verified snapshot, never a separate password lookup',async()=>{
+ const calls=[],read=createCurrentNetworkReader({platform:'linux',wlan:async(op,ssid,options)=>{
+  calls.push({op,ssid,options});return {ok:true,ssid:' 公共:测试  ',interfaceName:'wlan0',channel:11,bssid:'02:ab:00:00:00:04',password:'fixture: only '};
+ }});
+ const result=await read('lan',{interfaceName:'wlan0'});
+ assert.deepEqual(calls,[{op:'read-current',ssid:undefined,options:{interfaceName:'wlan0',includePassword:true}}]);
+ assert.deepEqual(result,{ok:true,mode:'lan',ssid:' 公共:测试  ',passwordRead:true,interfaceName:'wlan0',channel:11,bssid:'02:AB:00:00:00:04',password:'fixture: only '});
+ calls.length=0;const metadata=await read('lan',{interfaceName:'wlan0',includePassword:false});
+ assert.deepEqual(calls,[{op:'read-current',ssid:undefined,options:{interfaceName:'wlan0',includePassword:false}}]);
+ assert.equal(metadata.passwordRead,false);assert.equal('password' in metadata,false);
+});
+
 test('LAN metadata success with a password failure returns a partial result without credentials or raw error text',async()=>{
  const read=createCurrentNetworkReader({wlan:async op=>op==='read-network'?{ok:true,ssid:'PUBLIC-LAN',interfaceName:'Wi-Fi',channel:0}:{ok:false,error:'private-fixture must not escape'}});
  const result=await read('lan');

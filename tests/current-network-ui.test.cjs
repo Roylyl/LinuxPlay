@@ -23,6 +23,14 @@ test('one reading control replaces the saved-password control in both modes',()=
  assert.ok(!html.includes('id="read-password"')&&!html.includes('id="password-result"'));
  assert.ok(!appSource.includes("$('read-password')")&&!appSource.includes('passwordBusy'));
 });
+test('the connection page offers both wireless network modes and no USB CarPlay controls',()=>{
+ const html=fs.readFileSync(require.resolve('../src/ui/index.html'),'utf8');
+ for(const id of ['targetBluetooth','refresh-bt','wirelessMode','networkInterface','autoReconnect','read-network','bluetooth-settings'])assert.ok(html.includes(`id="${id}"`),id);
+ assert.match(html,/<select id="wirelessMode"><option value="hotspot"[^>]*>[^<]*<\/option><option value="lan"[^>]*>/);
+ for(const id of ['wired-mode','wireless-mode','wired-phone','wired-status','wired-detail','refresh-wired','targetUsb','autoStartUsb'])assert.ok(!html.includes(`id="${id}"`)&&!appSource.includes(`$('${id}')`),id);
+ assert.doesNotMatch(appSource,/wired-devices|message\.type==='wired'|save\('connectionType'/);
+ assert.match(appSource,/电脑可使用Wi-Fi或网线/);
+});
 test('LAN reading saves coherent network and password values without changing hotspot configuration',async()=>{
  const r=fixture(),save=deferred();r.context.call=(op,values)=>{r.saves.push({op,values});return save.promise};
  const operation=r.read();await tick();

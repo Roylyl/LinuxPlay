@@ -5,7 +5,7 @@ function fixture({strict=true,acceptedSize,resizeError=false,verified=true}={}){
  const displays=[{id:1,scaleFactor:2,bounds:{x:0,y:0,width:1920,height:1200},workArea:{x:0,y:0,width:1920,height:1170}},{id:2,scaleFactor:1,bounds:{x:1920,y:0,width:1920,height:1080},workArea:{x:1920,y:0,width:1920,height:1050}}];
  const win={videoAspectRatio:16/9,isDestroyed:()=>false,isMinimized:()=>false,
   getBounds:()=>({...bounds}),getContentSize:()=>[bounds.width,bounds.height-30],
-  setResizable(value){calls.push(['resizable',value])},
+  setResizable(value){calls.push(['resizable',value])},setAspectRatio(ratio){calls.push(['aspect',ratio])},
   setContentSize(width,height){calls.push(['content',width,height]);if(resizeError)throw Error('WM rejected resize');const size=acceptedSize||[width,height];bounds={...bounds,width:size[0],height:size[1]+30}},
   setBounds(value){bounds={...value};calls.push(['bounds',value])},
   setPosition(x,y){bounds={...bounds,x,y};calls.push(['position',x,y])},
